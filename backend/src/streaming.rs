@@ -3,7 +3,7 @@ use axum::{
     http::{header, HeaderMap, Method, StatusCode},
     response::{IntoResponse, Response},
 };
-use std::io::{ErrorKind, SeekFrom};
+use std::{io::{ErrorKind, SeekFrom}, path::Path};
 use tokio::{
     fs::File,
     io::{AsyncReadExt, AsyncSeekExt},
@@ -11,8 +11,12 @@ use tokio::{
 use tokio_util::io::ReaderStream;
 
 const VIDEO_PATH: &str = "storage/sample.mp4";
+// Read in bounded chunks instead of allocating a buffer the size of the video.
+// Other HTTP and OS buffers also contribute to memory usage.
 const CHUNK_SIZE: usize = 64 * 1024;
 
+// An enum expresses the three possible decisions without magic numbers.
+// Partial uses inclusive byte offsets, as required by HTTP Range.
 #[derive(Debug, PartialEq, Eq)]
 enum Selection {
     Full,
@@ -23,6 +27,8 @@ enum Selection {
 // Support one byte range: start-end, start-, or -suffix.
 // Ignore malformed, unknown-unit and multi-range requests in v0.
 fn select_range(value: &str, size: u64) -> Selection {
+    // &str borrows text without copying it. split_once returns an Option.
+    // let-else extracts Some(...) or exits early on None.
     let Some((unit, range)) = value.trim().split_once('=') else {
         return Selection::Full;
     };
@@ -40,6 +46,7 @@ fn select_range(value: &str, size: u64) -> Selection {
         s.parse().ok()
     }
 
+    // A suffix range, e.g. bytes=-10, selects the final ten bytes.
     if first.is_empty() {
         let Some(suffix) = number(last) else {
             return Selection::Full;
@@ -68,6 +75,8 @@ fn select_range(value: &str, size: u64) -> Selection {
         Some(end)
     };
 
+    // Offsets are zero-based: the last byte is size - 1.
+    // Reject out-of-bounds starts before subtracting from size.
     if start >= size {
         return Selection::Unsatisfiable;
     }
@@ -78,13 +87,23 @@ fn select_range(value: &str, size: u64) -> Selection {
 }
 
 pub async fn video(method: Method, headers: HeaderMap) -> Response {
-    let mut file = match File::open(VIDEO_PATH).await {
+    // The public endpoint always serves our one local sample.
+    serve_video(Path::new(VIDEO_PATH), method, headers).await
+}
+
+// Accepting a path here allows tests to use a tiny temporary file instead
+// of needing a real MP4. The path is not supplied by the HTTP client.
+async fn serve_video(path: &Path, method: Method, headers: HeaderMap) -> Response {
+    // Each request opens its own file handle and therefore has its own cursor.
+    // mut is needed because seek() and reading change the cursor.
+    let mut file = match File::open(path).await {
         Ok(file) => file,
         Err(error) if error.kind() == ErrorKind::NotFound => {
             return (StatusCode::NOT_FOUND, "Place sample.mp4 in backend/storage/").into_response();
         }
         Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     };
+    // Get the file length from metadata, without reading its contents.
     let size = match file.metadata().await {
         Ok(metadata) if metadata.is_file() => metadata.len(),
         _ => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
@@ -108,6 +127,8 @@ pub async fn video(method: Method, headers: HeaderMap) -> Response {
         .header(header::ACCEPT_RANGES, "bytes")
         .header(header::CACHE_CONTROL, "no-store");
 
+    // match handles each enum variant explicitly. The resulting tuple gives
+    // us the starting offset and number of bytes to send.
     let (start, length) = match selection {
         Selection::Full => {
             response = response.status(StatusCode::OK);
@@ -117,6 +138,7 @@ pub async fn video(method: Method, headers: HeaderMap) -> Response {
             response = response
                 .status(StatusCode::PARTIAL_CONTENT)
                 .header(header::CONTENT_RANGE, format!("bytes {start}-{end}/{size}"));
+            // Both endpoints are inclusive: bytes 10-19 contain 10 bytes.
             (start, end - start + 1)
         }
         Selection::Unsatisfiable => {
@@ -137,12 +159,17 @@ pub async fn video(method: Method, headers: HeaderMap) -> Response {
         return response.body(Body::empty()).expect("valid response headers");
     }
 
+    // Seeking moves the cursor; it does not read all preceding bytes.
     if file.seek(SeekFrom::Start(start)).await.is_err() {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     }
 
     // Limit the reader to the selected range, and stream bounded chunks.
     // Never read the complete video into a Vec or allocate the range length.
+    // take() moves ownership of the file into the limited reader. The stream
+    // owns that reader, so the file stays open after this function returns.
+    // Axum polls the stream as it sends the response. Dropping the stream
+    // releases its file handle, including when a client disconnects.
     let stream = ReaderStream::with_capacity(file.take(length), CHUNK_SIZE);
     response
         .body(Body::from_stream(stream))
@@ -187,4 +214,57 @@ mod tests {
             assert_eq!(select_range(value, 100), Selection::Full);
         }
     }
+
+    #[tokio::test]
+    async fn response_contains_only_requested_bytes() {
+        // A real MP4 is unnecessary here: the server only transports bytes.
+        let path = std::env::temp_dir().join(format!(
+            "loltube-range-test-{}-{}.bin",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("system clock")
+                .as_nanos()
+        ));
+
+        // Remove the test file even if an assertion panics.
+        struct TestFile(std::path::PathBuf);
+        impl Drop for TestFile {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+        let file = TestFile(path);
+        tokio::fs::write(&file.0, b"0123456789").await.expect("write fixture");
+
+        let mut headers = HeaderMap::new();
+        headers.insert(header::RANGE, "bytes=2-5".parse().unwrap());
+
+        let response = serve_video(&file.0, Method::GET, headers).await;
+        assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(response.headers()[header::CONTENT_RANGE], "bytes 2-5/10");
+        assert_eq!(response.headers()[header::CONTENT_LENGTH], "4");
+
+        // Collecting the body is fine in a test with a tiny known payload.
+        // The real server never collects the whole video.
+        let body = axum::body::to_bytes(response.into_body(), 10).await.unwrap();
+        assert_eq!(body.as_ref(), b"2345");
+
+        let response = serve_video(&file.0, Method::GET, HeaderMap::new()).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 10).await.unwrap();
+        assert_eq!(body.as_ref(), b"0123456789");
+
+        let response = serve_video(&file.0, Method::HEAD, HeaderMap::new()).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[header::CONTENT_LENGTH], "10");
+        assert!(axum::body::to_bytes(response.into_body(), 10).await.unwrap().is_empty());
+
+        let mut headers = HeaderMap::new();
+        headers.insert(header::RANGE, "bytes=10-".parse().unwrap());
+        let response = serve_video(&file.0, Method::GET, headers).await;
+        assert_eq!(response.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+        assert_eq!(response.headers()[header::CONTENT_RANGE], "bytes */10");
+    }
+
 }
